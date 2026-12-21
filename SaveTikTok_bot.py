@@ -5,6 +5,8 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import BufferedInputFile, Message
 import os
+import json
+import time
 
 TOKEN = os.getenv("BOT_TOKEN")  # Токен Telegram-бота
 CAPTION = "Рад был помочь, @SaveAsTT_bot"
@@ -24,12 +26,54 @@ API_LOVETIK = "https://" + ".".join(["lovetik", "com"]) + "/api/ajax/search"
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
+ADMIN_ID = 5271199341
+STATS_FILE = "stats.json"
+
+def load_stats():
+    if not os.path.exists(STATS_FILE):
+        return {"users": {}, "total_messages": 0}
+    try:
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"users": {}, "total_messages": 0}
+
+def save_stats(data):
+    with open(STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+def record_message(user_id, username, text):
+    data = load_stats()
+    uid = str(user_id)
+    if uid not in data["users"]:
+        data["users"][uid] = {"username": username or "NoUsername", "started": False, "messages": []}
+    data["users"][uid]["messages"].append({"text": text, "time": int(time.time())})
+    # храним только последние 50 сообщений на пользователя
+    data["users"][uid]["messages"] = data["users"][uid]["messages"][-50:]
+    data["total_messages"] += 1
+    save_stats(data)
+
+def record_start(user_id, username):
+    data = load_stats()
+    uid = str(user_id)
+    if uid not in data["users"]:
+        data["users"][uid] = {"username": username or "NoUsername", "started": False, "messages": []}
+    data["users"][uid]["started"] = True
+    save_stats(data)
+
 
 class LoggingMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Message, data: dict):
         username = event.from_user.username or "NoUsername"
         text = event.text or f"[{event.content_type}]"
         print(f"[LOG] @{username} ({event.from_user.id}): {text}")
+        
+        # Запись статистики
+        if event.text and event.text.startswith("/start"):
+            record_start(event.from_user.id, event.from_user.username)
+        else:
+            record_message(event.from_user.id, event.from_user.username, text)
+        
         return await handler(event, data)
 
 
@@ -76,6 +120,57 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer("Привет! \n\nОтправь ссылку на видео или фото из TikTok, и через пару секунд оно будет у тебя без водяного знака.")
+
+
+@dp.message(F.text == "/stats")
+async def cmd_stats(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return  # игнорируем не-админа
+
+    data = load_stats()
+    users = data["users"]
+    total_users = len(users)
+    started_users = sum(1 for u in users.values() if u.get("started"))
+    total_msgs = data.get("total_messages", 0)
+
+    text = (
+        f"📊 Статистика бота\n\n"
+        f"👥 Всего пользователей: {total_users}\n"
+        f"✅ Из них нажали /start: {started_users}\n"
+        f"💬 Всего сообщений: {total_msgs}\n\n"
+        f"Выбери пользователя:"
+    )
+    
+    # Кнопки: по 10 на страницу
+    user_ids = list(users.keys())[:10]  # можно добавить пагинацию позже
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"@{users[uid]['username']} ({uid})", callback_data=f"view_{uid}")]
+        for uid in user_ids
+    ])
+    
+    await message.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("view_"))
+async def view_user(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = call.data.split("_")[1]
+    data = load_stats()
+    user = data["users"].get(uid)
+    if not user:
+        await call.answer("Пользователь не найден", show_alert=True)
+        return
+
+    msgs = user["messages"][-20:]
+    text = f"👤 @{user['username']} (ID: {uid})\n"
+    text += f"Нажимал /start: {'Да' if user['started'] else 'Нет'}\n\n"
+    text += "Последние сообщения:\n"
+    for m in msgs:
+        text += f"• {m['text']}\n"
+    
+    await call.message.edit_text(text[:4000])  # лимит Телеграма
+    await call.answer()
 
 
 @dp.message(F.text.regexp(r"https?://(www\.|vm\.|vt\.)?tiktok\.com/\S+"))
