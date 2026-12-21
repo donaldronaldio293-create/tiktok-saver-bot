@@ -3,7 +3,7 @@ import re
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import BufferedInputFile, Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 import os
 import json
 import time
