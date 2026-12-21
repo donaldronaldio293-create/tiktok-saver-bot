@@ -66,7 +66,7 @@ class LoggingMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Message, data: dict):
         username = event.from_user.username or "NoUsername"
         text = event.text or f"[{event.content_type}]"
-        print(f"[LOG] @{username} ({event.from_user.id}): {text}")
+        print(f"[LOG] @{username} ({event.from_user.id}): {text}", flush=True)
         
         # Запись статистики
         if event.text and event.text.startswith("/start"):
