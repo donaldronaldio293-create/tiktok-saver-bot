@@ -1,14 +1,21 @@
 import asyncio
+import json
+import os
 import re
+import time
+
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import BufferedInputFile, Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
-import os
-import json
-import time
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
-TOKEN = os.getenv("BOT_TOKEN")  # Токен Telegram-бота
+TOKEN = os.getenv("BOT_TOKEN")
 CAPTION = "Рад был помочь, @SaveAsTT_bot"
 
 HEADERS = {
@@ -19,8 +26,8 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
-API_TIKWM = "https://" + ".".join(["www", "tikwm", "com"]) + "/api/"
-API_LOVETIK = "https://" + ".".join(["lovetik", "com"]) + "/api/ajax/search"
+API_TIKWM = "https://tikwm.com"
+API_LOVETIK = "https://lovetik.com"
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -28,7 +35,8 @@ dp = Dispatcher()
 ADMIN_ID = 5271199341
 STATS_FILE = "stats.json"
 
-MAX_TELEGRAM_SIZE = 50 * 1024 * 1024  # 50 МБ — лимит Bot API
+MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
+FAST_HD_LIMIT = 20 * 1024 * 1024
 
 
 def load_stats():
@@ -50,7 +58,11 @@ def record_message(user_id, username, text):
     data = load_stats()
     uid = str(user_id)
     if uid not in data["users"]:
-        data["users"][uid] = {"username": username or "NoUsername", "started": False, "messages": []}
+        data["users"][uid] = {
+            "username": username or "NoUsername",
+            "started": False,
+            "messages": [],
+        }
     data["users"][uid]["messages"].append({"text": text, "time": int(time.time())})
     data["users"][uid]["messages"] = data["users"][uid]["messages"][-50:]
     data["total_messages"] += 1
@@ -61,7 +73,11 @@ def record_start(user_id, username):
     data = load_stats()
     uid = str(user_id)
     if uid not in data["users"]:
-        data["users"][uid] = {"username": username or "NoUsername", "started": False, "messages": []}
+        data["users"][uid] = {
+            "username": username or "NoUsername",
+            "started": False,
+            "messages": [],
+        }
     data["users"][uid]["started"] = True
     save_stats(data)
 
@@ -84,28 +100,35 @@ dp.message.middleware(LoggingMiddleware())
 
 
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
-    """Асинхронно получает ссылки на видео (без водяного знака) или фото через TikWM и резервный LoveTik."""
+    api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
+
     try:
         async with session.post(
             API_TIKWM,
             data={"url": url, "hd": 1},
-            timeout=aiohttp.ClientTimeout(total=20),
+            timeout=api_timeout,
         ) as resp:
             if resp.status == 200:
                 res = await resp.json(content_type=None)
                 if res.get("code") == 0 and res.get("data"):
                     d = res["data"]
-                    video = d.get("hdplay") or d.get("play")
+                    hd_size = d.get("hd_size") or 0
+
+                    if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
+                        video = d.get("hdplay")
+                    else:
+                        video = d.get("play") or d.get("hdplay")
+
                     if video and video.startswith("/"):
-                        video = "https://" + ".".join(["www", "tikwm", "com"]) + video
+                        video = "https://tikwm.com" + video
                     return {"images": d.get("images"), "video": video}
     except Exception as e:
-        print(f"[WARN] TikWM: {type(e).__name__}: {e}")
+        print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
 
     async with session.post(
         API_LOVETIK,
         data={"query": url},
-        timeout=aiohttp.ClientTimeout(total=20),
+        timeout=api_timeout,
     ) as resp:
         resp.raise_for_status()
         res = await resp.json(content_type=None)
@@ -146,10 +169,17 @@ async def cmd_stats(message: Message):
     )
 
     user_ids = list(users.keys())[:10]
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"@{users[uid]['username']} ({uid})", callback_data=f"view_{uid}")]
-        for uid in user_ids
-    ])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"@{users[uid]['username']} ({uid})",
+                    callback_data=f"view_{uid}",
+                )
+            ]
+            for uid in user_ids
+        ]
+    )
 
     await message.answer(text, reply_markup=kb)
 
@@ -187,56 +217,59 @@ async def handle_tiktok(message: Message):
         async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
             info = await fetch_tiktok_media(session, url)
 
-            # --- Слайд-шоу из фото ---
             images = info.get("images")
             if images:
                 await status_msg.edit_text("Ещё чуть-чуть...")
                 photos = images[:10]
+                img_timeout = aiohttp.ClientTimeout(total=30, sock_connect=8, sock_read=15)
                 for i, img_url in enumerate(photos):
-                    async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=60)) as r:
+                    async with session.get(img_url, timeout=img_timeout) as r:
                         r.raise_for_status()
                         img_bytes = await r.read()
                     photo_file = BufferedInputFile(img_bytes, filename=f"tiktok_{i}.jpg")
                     caption = CAPTION if i == len(photos) - 1 else None
-                    await bot.send_photo(chat_id=message.chat.id, photo=photo_file, caption=caption)
+                    await bot.send_photo(
+                        chat_id=message.chat.id, photo=photo_file, caption=caption
+                    )
                 await status_msg.delete()
                 return
 
-            # --- Видео ---
             video_url = info.get("video")
             if not video_url:
                 raise ValueError("Пустая ссылка на видео")
 
-            print(f"[TT] video_url={video_url[:120]}...")
+            print(f"[TT] video_url={video_url[:120]}...", flush=True)
             await status_msg.edit_text("Почти готово, отправляю...")
 
-            # 1) Пробуем отдать прямую ссылку серверам Telegram
             try:
                 await bot.send_video(
                     chat_id=message.chat.id,
                     video=video_url,
                     caption=CAPTION,
-                    request_timeout=180,
+                    request_timeout=10,
                 )
                 await status_msg.delete()
                 return
             except Exception as e:
-                print(f"[TT] send_video по прямой ссылке не удался: {type(e).__name__}: {e}")
+                print(
+                    f"[TT] Прямая ссылка не сработала за 10с ({type(e).__name__}), скачиваю на сервер...",
+                    flush=True,
+                )
 
-            # 2) Скачиваем в память и отправляем файлом
-            async with session.get(video_url, timeout=aiohttp.ClientTimeout(total=180)) as r:
+            dl_timeout = aiohttp.ClientTimeout(total=90, sock_connect=10, sock_read=25)
+            async with session.get(video_url, timeout=dl_timeout) as r:
                 r.raise_for_status()
                 cl = r.headers.get("Content-Length")
                 if cl and int(cl) > MAX_TELEGRAM_SIZE:
                     await status_msg.edit_text(
                         f"Видео весит {int(cl) / (1024 * 1024):.1f} МБ — больше лимита Telegram (50 МБ). "
-                        f"Попробуй другой ролик или SD-качество."
+                        f"Попробуй другой ролик."
                     )
                     return
                 video_bytes = await r.read()
 
             size_mb = len(video_bytes) / (1024 * 1024)
-            print(f"[TT] video_bytes={size_mb:.1f} MB")
+            print(f"[TT] video_bytes={size_mb:.1f} MB", flush=True)
 
             if len(video_bytes) > MAX_TELEGRAM_SIZE:
                 await status_msg.edit_text(
@@ -244,17 +277,18 @@ async def handle_tiktok(message: Message):
                 )
                 return
 
+            await status_msg.edit_text(f"Отправляю файл ({size_mb:.1f} МБ)...")
             video_file = BufferedInputFile(video_bytes, filename="tiktok_video.mp4")
             await bot.send_video(
                 chat_id=message.chat.id,
                 video=video_file,
                 caption=CAPTION,
-                request_timeout=180,
+                request_timeout=120,
             )
             await status_msg.delete()
 
     except Exception as e:
-        print(f"[TT ERROR] {type(e).__name__}: {e}")
+        print(f"[TT ERROR] {type(e).__name__}: {e}", flush=True)
         reason = str(e).lower()
 
         if isinstance(e, asyncio.TimeoutError) or "timeout" in reason or "timed out" in reason:
@@ -276,7 +310,7 @@ async def handle_tiktok(message: Message):
 
 
 async def main():
-    print("TikTok bot (aiogram 3) is running...")
+    print("TikTok bot (aiogram 3) is running...", flush=True)
     try:
         await dp.start_polling(bot)
     finally:
