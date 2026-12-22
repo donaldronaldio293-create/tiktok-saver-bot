@@ -102,6 +102,25 @@ dp.message.middleware(LoggingMiddleware())
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
 
+    # 1. LoveTik первым
+    try:
+        async with session.post(
+            API_LOVETIK,
+            data={"query": url},
+            timeout=api_timeout,
+        ) as resp:
+            if resp.status == 200:
+                res = await resp.json(content_type=None)
+                links = res.get("links") or []
+                video = next((x["a"] for x in links if x.get("t") == "MP4" and x.get("a")), None)
+                if not video and links:
+                    video = links[0].get("a")
+                if video:
+                    return {"images": None, "video": video}
+    except Exception as e:
+        print(f"[WARN] LoveTik: {type(e).__name__}: {e}", flush=True)
+
+    # 2. TikWM вторым
     try:
         async with session.post(
             API_TIKWM,
@@ -121,24 +140,12 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
 
                     if video and video.startswith("/"):
                         video = "https://tikwm.com" + video
-                    return {"images": d.get("images"), "video": video}
+                    if video:
+                        return {"images": d.get("images"), "video": video}
     except Exception as e:
         print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
 
-    async with session.post(
-        API_LOVETIK,
-        data={"query": url},
-        timeout=api_timeout,
-    ) as resp:
-        resp.raise_for_status()
-        res = await resp.json(content_type=None)
-        links = res.get("links") or []
-        video = next((x["a"] for x in links if x.get("t") == "MP4" and x.get("a")), None)
-        if not video and links:
-            video = links[0].get("a")
-        if not video:
-            raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
-        return {"images": None, "video": video}
+    raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
 
 
 @dp.message(CommandStart())
@@ -217,6 +224,7 @@ async def handle_tiktok(message: Message):
         async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
             info = await fetch_tiktok_media(session, url)
 
+            # --- Слайд-шоу из фото ---
             images = info.get("images")
             if images:
                 await status_msg.edit_text("Ещё чуть-чуть...")
@@ -234,6 +242,7 @@ async def handle_tiktok(message: Message):
                 await status_msg.delete()
                 return
 
+            # --- Видео ---
             video_url = info.get("video")
             if not video_url:
                 raise ValueError("Пустая ссылка на видео")
@@ -241,6 +250,7 @@ async def handle_tiktok(message: Message):
             print(f"[TT] video_url={video_url[:120]}...", flush=True)
             await status_msg.edit_text("Почти готово, отправляю...")
 
+            # 1) Быстрая попытка отдать прямую ссылку серверам Telegram (ждём не более 10 сек)
             try:
                 await bot.send_video(
                     chat_id=message.chat.id,
@@ -256,7 +266,8 @@ async def handle_tiktok(message: Message):
                     flush=True,
                 )
 
-            dl_timeout = aiohttp.ClientTimeout(total=90, sock_connect=10, sock_read=25)
+            # 2) Потоковое скачивание в память с жёстким контролем размера и таймаутов
+            dl_timeout = aiohttp.ClientTimeout(total=40, sock_connect=10, sock_read=15)
             async with session.get(video_url, timeout=dl_timeout) as r:
                 r.raise_for_status()
                 cl = r.headers.get("Content-Length")
@@ -266,16 +277,21 @@ async def handle_tiktok(message: Message):
                         f"Попробуй другой ролик."
                     )
                     return
-                video_bytes = await r.read()
+
+                chunks = []
+                total = 0
+                async for chunk in r.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > MAX_TELEGRAM_SIZE:
+                        await status_msg.edit_text(
+                            "Видео больше 50 МБ (лимит Telegram)."
+                        )
+                        return
+                    chunks.append(chunk)
+                video_bytes = b"".join(chunks)
 
             size_mb = len(video_bytes) / (1024 * 1024)
             print(f"[TT] video_bytes={size_mb:.1f} MB", flush=True)
-
-            if len(video_bytes) > MAX_TELEGRAM_SIZE:
-                await status_msg.edit_text(
-                    f"Видео весит {size_mb:.1f} МБ — больше лимита Telegram (50 МБ)."
-                )
-                return
 
             await status_msg.edit_text(f"Отправляю файл ({size_mb:.1f} МБ)...")
             video_file = BufferedInputFile(video_bytes, filename="tiktok_video.mp4")
