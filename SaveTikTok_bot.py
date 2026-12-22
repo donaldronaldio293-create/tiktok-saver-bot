@@ -28,6 +28,7 @@ HEADERS = {
 
 API_TIKWM = "https://tikwm.com"
 API_LOVETIK = "https://lovetik.com"
+API_TIKLYDOWN = "https://api.tiklydown.eu.org/api/download"
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -102,15 +103,20 @@ dp.message.middleware(LoggingMiddleware())
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
 
-    # 1. LoveTik первым
+    # 1) LoveTik
     try:
         async with session.post(
             API_LOVETIK,
             data={"query": url},
             timeout=api_timeout,
         ) as resp:
+            body = await resp.text()
+            print(f"[LOVETIK] status={resp.status} body={body[:150]}", flush=True)
             if resp.status == 200:
-                res = await resp.json(content_type=None)
+                try:
+                    res = json.loads(body)
+                except json.JSONDecodeError:
+                    res = {}
                 links = res.get("links") or []
                 video = next((x["a"] for x in links if x.get("t") == "MP4" and x.get("a")), None)
                 if not video and links:
@@ -120,24 +126,27 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     except Exception as e:
         print(f"[WARN] LoveTik: {type(e).__name__}: {e}", flush=True)
 
-    # 2. TikWM вторым
+    # 2) TikWM
     try:
         async with session.post(
             API_TIKWM,
             data={"url": url, "hd": 1},
             timeout=api_timeout,
         ) as resp:
+            body = await resp.text()
+            print(f"[TIKWM] status={resp.status} body={body[:150]}", flush=True)
             if resp.status == 200:
-                res = await resp.json(content_type=None)
+                try:
+                    res = json.loads(body)
+                except json.JSONDecodeError:
+                    res = {}
                 if res.get("code") == 0 and res.get("data"):
                     d = res["data"]
                     hd_size = d.get("hd_size") or 0
-
                     if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
                         video = d.get("hdplay")
                     else:
                         video = d.get("play") or d.get("hdplay")
-
                     if video and video.startswith("/"):
                         video = "https://tikwm.com" + video
                     if video:
@@ -145,7 +154,28 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     except Exception as e:
         print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
 
-    raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
+    # 3) TiklyDown
+    try:
+        async with session.get(
+            API_TIKLYDOWN,
+            params={"url": url},
+            timeout=api_timeout,
+        ) as resp:
+            body = await resp.text()
+            print(f"[TIKLY] status={resp.status} body={body[:150]}", flush=True)
+            if resp.status == 200:
+                try:
+                    res = json.loads(body)
+                except json.JSONDecodeError:
+                    res = {}
+                video = (res.get("video") or {}).get("noWatermark")
+                images = res.get("images")
+                if video or images:
+                    return {"images": images, "video": video}
+    except Exception as e:
+        print(f"[WARN] TiklyDown: {type(e).__name__}: {e}", flush=True)
+
+    raise ValueError("Все API временно недоступны. Попробуй позже.")
 
 
 @dp.message(CommandStart())
@@ -224,7 +254,6 @@ async def handle_tiktok(message: Message):
         async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
             info = await fetch_tiktok_media(session, url)
 
-            # --- Слайд-шоу из фото ---
             images = info.get("images")
             if images:
                 await status_msg.edit_text("Ещё чуть-чуть...")
@@ -242,7 +271,6 @@ async def handle_tiktok(message: Message):
                 await status_msg.delete()
                 return
 
-            # --- Видео ---
             video_url = info.get("video")
             if not video_url:
                 raise ValueError("Пустая ссылка на видео")
@@ -250,7 +278,6 @@ async def handle_tiktok(message: Message):
             print(f"[TT] video_url={video_url[:120]}...", flush=True)
             await status_msg.edit_text("Почти готово, отправляю...")
 
-            # 1) Быстрая попытка отдать прямую ссылку серверам Telegram (ждём не более 10 сек)
             try:
                 await bot.send_video(
                     chat_id=message.chat.id,
@@ -266,7 +293,6 @@ async def handle_tiktok(message: Message):
                     flush=True,
                 )
 
-            # 2) Потоковое скачивание в память с жёстким контролем размера и таймаутов
             dl_timeout = aiohttp.ClientTimeout(total=40, sock_connect=10, sock_read=15)
             async with session.get(video_url, timeout=dl_timeout) as r:
                 r.raise_for_status()
@@ -283,9 +309,7 @@ async def handle_tiktok(message: Message):
                 async for chunk in r.content.iter_chunked(65536):
                     total += len(chunk)
                     if total > MAX_TELEGRAM_SIZE:
-                        await status_msg.edit_text(
-                            "Видео больше 50 МБ (лимит Telegram)."
-                        )
+                        await status_msg.edit_text("Видео больше 50 МБ (лимит Telegram).")
                         return
                     chunks.append(chunk)
                 video_bytes = b"".join(chunks)
