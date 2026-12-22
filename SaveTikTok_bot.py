@@ -26,6 +26,7 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
+# ВАЖНО: полные пути к API, а не главные страницы
 API_TIKWM = "https://www.tikwm.com/api/"
 API_LOVETIK = "https://lovetik.com/api/ajax/search"
 
@@ -102,11 +103,11 @@ dp.message.middleware(LoggingMiddleware())
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
 
-    # 1) TikWM (видео + фото-слайдшоу)
+    # 1) TikWM (GET, реже упирается в Cloudflare 403)
     try:
-        async with session.post(
+        async with session.get(
             API_TIKWM,
-            data={"url": url, "hd": 1},
+            params={"url": url, "hd": 1},
             timeout=api_timeout,
         ) as resp:
             if resp.status == 200:
@@ -125,6 +126,8 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
                         video = "https://www.tikwm.com" + video
                     if video or d.get("images"):
                         return {"images": d.get("images"), "video": video}
+            else:
+                print(f"[WARN] TikWM status={resp.status}", flush=True)
     except Exception as e:
         print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
 
@@ -134,6 +137,7 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
             **HEADERS,
             "Origin": "https://lovetik.com",
             "Referer": "https://lovetik.com/",
+            "X-Requested-With": "XMLHttpRequest",
         }
         async with session.post(
             API_LOVETIK,
@@ -141,9 +145,10 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
             headers=headers_lovetik,
             timeout=api_timeout,
         ) as resp:
+            body = await resp.text()
             if resp.status == 200:
                 try:
-                    res = await resp.json(content_type=None)
+                    res = json.loads(body)
                 except Exception:
                     res = {}
                 links = res.get("links") or []
@@ -152,6 +157,7 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
                     video = links[0].get("a")
                 if video:
                     return {"images": None, "video": video}
+            print(f"[WARN] LoveTik status={resp.status} body={body[:120]}", flush=True)
     except Exception as e:
         print(f"[WARN] LoveTik: {type(e).__name__}: {e}", flush=True)
 
