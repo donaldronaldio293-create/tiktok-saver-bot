@@ -9,7 +9,7 @@ import aiohttp
 import yt_dlp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -42,28 +42,18 @@ STATS_FILE = "stats.json"
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 FAST_HD_LIMIT = 20 * 1024 * 1024
 
-UPDATE_VERSION = "v2.0_youtube"
-UPDATE_POST_TEXT = (
-    "🚀 <b>Вышло обновление бота!</b>\n\n"
-    "Теперь я умею скачивать не только ролики и фото из <b>TikTok</b>, "
-    "но и обычные видео и <b>Shorts с YouTube</b> — просто отправь ссылку!\n\n"
-    "⚠️ <i>Напоминание: из-за ограничений Telegram не получится загрузить видео, "
-    "если его размер превышает 50 МБ.</i>"
-)
-
 
 def load_stats():
     if not os.path.exists(STATS_FILE):
-        return {"users": {}, "total_messages": 0, "announced_versions": []}
+        return {"users": {}, "total_messages": 0}
     try:
         with open(STATS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             data.setdefault("users", {})
             data.setdefault("total_messages", 0)
-            data.setdefault("announced_versions", [])
             return data
     except Exception:
-        return {"users": {}, "total_messages": 0, "announced_versions": []}
+        return {"users": {}, "total_messages": 0}
 
 
 def save_stats(data):
@@ -116,35 +106,51 @@ class LoggingMiddleware(BaseMiddleware):
 dp.message.middleware(LoggingMiddleware())
 
 
-async def broadcast_update_once():
-    data = load_stats()
-    if UPDATE_VERSION in data.get("announced_versions", []):
+@dp.message(Command("post"))
+async def cmd_post(message: Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
         return
 
-    data["announced_versions"].append(UPDATE_VERSION)
-    save_stats(data)
+    post_text = (command.args or "").strip()
+    if not post_text:
+        await message.answer(
+            "Напиши текст поста после команды.\n\n"
+            "Пример:\n"
+            "<code>/post Вышло обновление! Теперь бот умеет скачивать видео и Shorts с YouTube. Важно: видео тяжелее 50 МБ загрузить не получится.</code>",
+            parse_mode="HTML",
+        )
+        return
 
+    data = load_stats()
     user_ids = list(data.get("users", {}).keys())
     if not user_ids:
-        print("[UPDATE] Нет пользователей для рассылки.", flush=True)
+        await message.answer("В базе пока нет пользователей для рассылки.")
         return
 
+    status_msg = await message.answer(f"Начинаю рассылку ({len(user_ids)} польз.)...")
     sent = 0
+    failed = 0
+
     for uid in user_ids:
         try:
             await bot.send_message(
                 chat_id=int(uid),
-                text=UPDATE_POST_TEXT,
+                text=post_text,
                 parse_mode="HTML",
             )
             sent += 1
             await asyncio.sleep(0.05)
         except TelegramForbiddenError:
-            pass
+            failed += 1
         except Exception as e:
-            print(f"[UPDATE WARN] Не удалось отправить {uid}: {e}", flush=True)
+            failed += 1
+            print(f"[POST WARN] Не удалось отправить {uid}: {e}", flush=True)
 
-    print(f"[UPDATE] Пост об обновлении отправлен: {sent}/{len(user_ids)}", flush=True)
+    await status_msg.edit_text(
+        f"✅ Рассылка завершена!\n"
+        f"Доставлено: {sent}\n"
+        f"Не доставлено (заблокировали бота / ошибка): {failed}"
+    )
 
 
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
@@ -466,7 +472,6 @@ async def handle_youtube(message: Message):
 
 async def main():
     print("Bot (TikTok + YouTube, aiogram 3) is running...", flush=True)
-    await broadcast_update_once()
     try:
         await dp.start_polling(bot)
     finally:
