@@ -2,3 +2,4 @@ aiogram
 aiohttp
 yt-dlp
 imageio-ffmpeg
+curl_cffi
