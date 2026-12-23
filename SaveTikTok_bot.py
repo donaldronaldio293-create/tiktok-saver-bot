@@ -153,43 +153,54 @@ async def cmd_post(message: Message, command: CommandObject):
 
 
 # ==================== TIKTOK API ====================
+API_TIKLYDOWN = "https://eu.org"
+
+
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
+    tikwm_headers = {
+        **HEADERS,
+        "Origin": "https://www.tikwm.com",
+        "Referer": "https://www.tikwm.com/",
+    }
 
-    try:
-        async with session.get(
-            API_TIKWM,
-            params={"url": url, "hd": 1},
-            timeout=api_timeout,
-        ) as resp:
-            if resp.status == 200:
-                try:
+    # 1) TikWM (GET, а при 403 пробуем POST)
+    for method in ("GET", "POST"):
+        try:
+            req = (
+                session.get(API_TIKWM, params={"url": url, "hd": 1}, headers=tikwm_headers, timeout=api_timeout)
+                if method == "GET"
+                else session.post(API_TIKWM, data={"url": url, "hd": 1}, headers=tikwm_headers, timeout=api_timeout)
+            )
+            async with req as resp:
+                if resp.status == 200:
                     res = await resp.json(content_type=None)
-                except Exception:
-                    res = {}
-                if res.get("code") == 0 and res.get("data"):
-                    d = res["data"]
-                    hd_size = d.get("hd_size") or 0
-                    if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
-                        video = d.get("hdplay")
-                    else:
-                        video = d.get("play") or d.get("hdplay")
-                    if video and video.startswith("/"):
-                        video = "https://tikwm.com" + video
-                    if video or d.get("images"):
-                        return {"images": d.get("images"), "video": video}
-            else:
-                print(f"[WARN] TikWM status={resp.status}", flush=True)
-    except Exception as e:
-        print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
+                    if res.get("code") == 0 and res.get("data"):
+                        d = res["data"]
+                        hd_size = d.get("hd_size") or 0
+                        if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
+                            video = d.get("hdplay")
+                        else:
+                            video = d.get("play") or d.get("hdplay")
+                        if video and video.startswith("/"):
+                            video = "https://www.tikwm.com" + video
+                        if video or d.get("images"):
+                            return {"images": d.get("images"), "video": video}
+                print(f"[WARN] TikWM ({method}) status={resp.status}", flush=True)
+        except Exception as e:
+            print(f"[WARN] TikWM ({method}): {type(e).__name__}: {e}", flush=True)
 
+    # 2) LoveTik (сначала прогреваем сессию GET-запросом, чтобы получить куки)
     try:
         headers_lovetik = {
             **HEADERS,
             "Origin": "https://lovetik.com",
-            "Referer": "https://lovetik.com",
+            "Referer": "https://lovetik.com/",
             "X-Requested-With": "XMLHttpRequest",
         }
+        async with session.get("https://lovetik.com/", headers=HEADERS, timeout=api_timeout):
+            pass
+
         async with session.post(
             API_LOVETIK,
             data={"query": url},
@@ -197,22 +208,42 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
             timeout=api_timeout,
         ) as resp:
             body = await resp.text()
-            if resp.status == 200:
-                try:
-                    res = json.loads(body)
-                except Exception:
-                    res = {}
+            if resp.status == 200 and body.lstrip().startswith("{"):
+                res = json.loads(body)
                 links = res.get("links") or []
                 video = next((x["a"] for x in links if x.get("t") == "MP4" and x.get("a")), None)
                 if not video and links:
                     video = links[0].get("a")
                 if video:
                     return {"images": None, "video": video}
-            print(f"[WARN] LoveTik status={resp.status} body={body[:120]}", flush=True)
+            print(f"[WARN] LoveTik status={resp.status} body={body[:100]}", flush=True)
     except Exception as e:
         print(f"[WARN] LoveTik: {type(e).__name__}: {e}", flush=True)
 
+    # 3) Резервный TiklyDown API
+    try:
+        async with session.get(
+            API_TIKLYDOWN,
+            params={"url": url},
+            headers=HEADERS,
+            timeout=api_timeout,
+        ) as resp:
+            if resp.status == 200:
+                res = await resp.json(content_type=None)
+                images = res.get("images")
+                if images:
+                    img_urls = [img["url"] if isinstance(img, dict) else img for img in images]
+                    return {"images": img_urls, "video": None}
+                vid = res.get("video") or {}
+                video = vid.get("noWatermark") or vid.get("watermark")
+                if video:
+                    return {"images": None, "video": video}
+            print(f"[WARN] TiklyDown status={resp.status}", flush=True)
+    except Exception as e:
+        print(f"[WARN] TiklyDown: {type(e).__name__}: {e}", flush=True)
+
     raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
+
 
 
 # ==================== YOUTUBE API (ПО АНАЛОГИИ С TIKTOK) ====================
