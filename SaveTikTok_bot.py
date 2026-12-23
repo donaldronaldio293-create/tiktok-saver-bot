@@ -2,14 +2,18 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import time
 
 import aiohttp
+import yt_dlp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -26,7 +30,6 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
-# ВАЖНО: полные пути к API, а не главные страницы
 API_TIKWM = "https://www.tikwm.com/api/"
 API_LOVETIK = "https://lovetik.com/api/ajax/search"
 
@@ -39,15 +42,28 @@ STATS_FILE = "stats.json"
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 FAST_HD_LIMIT = 20 * 1024 * 1024
 
+UPDATE_VERSION = "v2.0_youtube"
+UPDATE_POST_TEXT = (
+    "🚀 <b>Вышло обновление бота!</b>\n\n"
+    "Теперь я умею скачивать не только ролики и фото из <b>TikTok</b>, "
+    "но и обычные видео и <b>Shorts с YouTube</b> — просто отправь ссылку!\n\n"
+    "⚠️ <i>Напоминание: из-за ограничений Telegram не получится загрузить видео, "
+    "если его размер превышает 50 МБ.</i>"
+)
+
 
 def load_stats():
     if not os.path.exists(STATS_FILE):
-        return {"users": {}, "total_messages": 0}
+        return {"users": {}, "total_messages": 0, "announced_versions": []}
     try:
         with open(STATS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            data.setdefault("users", {})
+            data.setdefault("total_messages", 0)
+            data.setdefault("announced_versions", [])
+            return data
     except Exception:
-        return {"users": {}, "total_messages": 0}
+        return {"users": {}, "total_messages": 0, "announced_versions": []}
 
 
 def save_stats(data):
@@ -100,10 +116,40 @@ class LoggingMiddleware(BaseMiddleware):
 dp.message.middleware(LoggingMiddleware())
 
 
+async def broadcast_update_once():
+    data = load_stats()
+    if UPDATE_VERSION in data.get("announced_versions", []):
+        return
+
+    data["announced_versions"].append(UPDATE_VERSION)
+    save_stats(data)
+
+    user_ids = list(data.get("users", {}).keys())
+    if not user_ids:
+        print("[UPDATE] Нет пользователей для рассылки.", flush=True)
+        return
+
+    sent = 0
+    for uid in user_ids:
+        try:
+            await bot.send_message(
+                chat_id=int(uid),
+                text=UPDATE_POST_TEXT,
+                parse_mode="HTML",
+            )
+            sent += 1
+            await asyncio.sleep(0.05)
+        except TelegramForbiddenError:
+            pass
+        except Exception as e:
+            print(f"[UPDATE WARN] Не удалось отправить {uid}: {e}", flush=True)
+
+    print(f"[UPDATE] Пост об обновлении отправлен: {sent}/{len(user_ids)}", flush=True)
+
+
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
 
-    # 1) TikWM (GET, реже упирается в Cloudflare 403)
     try:
         async with session.get(
             API_TIKWM,
@@ -131,7 +177,6 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     except Exception as e:
         print(f"[WARN] TikWM: {type(e).__name__}: {e}", flush=True)
 
-    # 2) Резервный LoveTik
     try:
         headers_lovetik = {
             **HEADERS,
@@ -164,11 +209,52 @@ async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
 
 
+def download_youtube_sync(url: str, tmp_dir: str):
+    out_tmpl = os.path.join(tmp_dir, "yt_video.%(ext)s")
+    ydl_opts = {
+        "format": "best[ext=mp4][acodec!=none][vcodec!=none][filesize<50M]/best[ext=mp4][acodec!=none][vcodec!=none]",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": MAX_TELEGRAM_SIZE,
+    }
+    if os.path.exists("cookies.txt"):
+        ydl_opts["cookiefile"] = "cookies.txt"
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            return None, "Не удалось получить информацию о видео."
+
+        if info.get("is_live"):
+            return None, "Прямые трансляции скачать нельзя."
+
+        approx_size = info.get("filesize") or info.get("filesize_approx") or 0
+        if approx_size and approx_size > MAX_TELEGRAM_SIZE:
+            size_mb = approx_size / (1024 * 1024)
+            return None, f"Видео весит ~{size_mb:.1f} МБ — больше лимита Telegram (50 МБ)."
+
+        ydl.download([url])
+
+    files = os.listdir(tmp_dir)
+    if not files:
+        return None, "Видео превышает лимит 50 МБ или недоступно для скачивания."
+
+    file_path = os.path.join(tmp_dir, files[0])
+    if os.path.getsize(file_path) > MAX_TELEGRAM_SIZE:
+        return None, "Видео больше 50 МБ (лимит Telegram)."
+
+    return file_path, None
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет!\n\nОтправь ссылку на видео или фото из TikTok, "
-        "и через пару секунд оно будет у тебя без водяного знака."
+        "Привет!\n\n"
+        "Отправь ссылку на видео или фото из TikTok либо на видео / Shorts из YouTube — "
+        "и через пару секунд оно будет у тебя.\n\n"
+        "⚠️ Важно: видео тяжелее 50 МБ загрузить не получится (лимит Telegram)."
     )
 
 
@@ -335,8 +421,52 @@ async def handle_tiktok(message: Message):
             await message.answer(msg)
 
 
+@dp.message(F.text.regexp(r"https?://(www\.|m\.)?(youtube\.com/(watch\?v=|shorts/)|youtu\.be/)\S+"))
+async def handle_youtube(message: Message):
+    match = re.search(r"https?://\S+", message.text)
+    url = match.group(0).strip()
+    status_msg = await message.reply("Загружаю с YouTube...")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_path, err = await asyncio.to_thread(download_youtube_sync, url, tmp_dir)
+            if err or not file_path:
+                await status_msg.edit_text(err or "Не удалось скачать видео с YouTube.")
+                return
+
+            size_mb = os.path.getsize(file_path) / (1024 * 1024)
+            print(f"[YT] file={size_mb:.1f} MB", flush=True)
+            await status_msg.edit_text(f"Отправляю видео ({size_mb:.1f} МБ)...")
+
+            video_file = FSInputFile(file_path, filename="youtube_video.mp4")
+            await bot.send_video(
+                chat_id=message.chat.id,
+                video=video_file,
+                caption=CAPTION,
+                request_timeout=180,
+            )
+            await status_msg.delete()
+
+    except Exception as e:
+        print(f"[YT ERROR] {type(e).__name__}: {e}", flush=True)
+        reason = str(e).lower()
+
+        if "sign in" in reason or "confirm you’re not a bot" in reason or "bot" in reason:
+            msg = "YouTube временно отклонил запрос сервера. Попробуй позже."
+        elif "too big" in reason or "larger than max-filesize" in reason:
+            msg = "Видео больше 50 МБ (лимит Telegram) — загрузить не получится."
+        else:
+            msg = "Не удалось скачать видео с YouTube. Возможно, оно длиннее лимита 50 МБ или недоступно."
+
+        try:
+            await status_msg.edit_text(msg)
+        except Exception:
+            await message.answer(msg)
+
+
 async def main():
-    print("TikTok bot (aiogram 3) is running...", flush=True)
+    print("Bot (TikTok + YouTube, aiogram 3) is running...", flush=True)
+    await broadcast_update_once()
     try:
         await dp.start_polling(bot)
     finally:
@@ -347,4 +477,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("TikTok bot stopped.")
+        print("Bot stopped.")
