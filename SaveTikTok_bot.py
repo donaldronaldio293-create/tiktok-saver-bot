@@ -3,6 +3,8 @@ import json
 import os
 import re
 import time
+import yt_dlp
+from curl_cffi.requests import AsyncSession
 
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -156,93 +158,55 @@ async def cmd_post(message: Message, command: CommandObject):
 API_TIKLYDOWN = "https://eu.org"
 
 
-async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
-    api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
-    tikwm_headers = {
-        **HEADERS,
-        "Origin": "https://www.tikwm.com",
-        "Referer": "https://www.tikwm.com/",
-    }
-
-    # 1) TikWM (GET, а при 403 пробуем POST)
-    for method in ("GET", "POST"):
-        try:
-            req = (
-                session.get(API_TIKWM, params={"url": url, "hd": 1}, headers=tikwm_headers, timeout=api_timeout)
-                if method == "GET"
-                else session.post(API_TIKWM, data={"url": url, "hd": 1}, headers=tikwm_headers, timeout=api_timeout)
+async def fetch_tiktok_media(url: str) -> dict:
+    # 1) TikWM через curl_cffi с имитацией Chrome (обходим Cloudflare 403)
+    try:
+        async with AsyncSession(impersonate="chrome", timeout=15) as s:
+            resp = await s.get(
+                API_TIKWM,
+                params={"url": url, "hd": 1},
+                headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "Origin": "https://www.tikwm.com",
+                    "Referer": "https://www.tikwm.com/",
+                },
             )
-            async with req as resp:
-                if resp.status == 200:
-                    res = await resp.json(content_type=None)
-                    if res.get("code") == 0 and res.get("data"):
-                        d = res["data"]
-                        hd_size = d.get("hd_size") or 0
-                        if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
-                            video = d.get("hdplay")
-                        else:
-                            video = d.get("play") or d.get("hdplay")
-                        if video and video.startswith("/"):
-                            video = "https://www.tikwm.com" + video
-                        if video or d.get("images"):
-                            return {"images": d.get("images"), "video": video}
-                print(f"[WARN] TikWM ({method}) status={resp.status}", flush=True)
-        except Exception as e:
-            print(f"[WARN] TikWM ({method}): {type(e).__name__}: {e}", flush=True)
+            if resp.status_code == 200:
+                res = resp.json()
+                if res.get("code") == 0 and res.get("data"):
+                    d = res["data"]
+                    hd_size = d.get("hd_size") or 0
+                    if d.get("hdplay") and (hd_size == 0 or hd_size <= FAST_HD_LIMIT):
+                        video = d.get("hdplay")
+                    else:
+                        video = d.get("play") or d.get("hdplay")
+                    if video and video.startswith("/"):
+                        video = "https://www.tikwm.com" + video
+                    if video or d.get("images"):
+                        return {"images": d.get("images"), "video": video}
+            print(f"[WARN] TikWM (curl_cffi) status={resp.status_code}", flush=True)
+    except Exception as e:
+        print(f"[WARN] TikWM (curl_cffi): {type(e).__name__}: {e}", flush=True)
 
-    # 2) LoveTik (сначала прогреваем сессию GET-запросом, чтобы получить куки)
-    try:
-        headers_lovetik = {
-            **HEADERS,
-            "Origin": "https://lovetik.com",
-            "Referer": "https://lovetik.com/",
-            "X-Requested-With": "XMLHttpRequest",
+    # 2) Резервный вариант: вытягиваем прямую ссылку на TikTok через yt-dlp (не требует куков)
+    def _ytdlp_tiktok():
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "best[ext=mp4]/best",
         }
-        async with session.get("https://lovetik.com/", headers=HEADERS, timeout=api_timeout):
-            pass
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            return info.get("url")
 
-        async with session.post(
-            API_LOVETIK,
-            data={"query": url},
-            headers=headers_lovetik,
-            timeout=api_timeout,
-        ) as resp:
-            body = await resp.text()
-            if resp.status == 200 and body.lstrip().startswith("{"):
-                res = json.loads(body)
-                links = res.get("links") or []
-                video = next((x["a"] for x in links if x.get("t") == "MP4" and x.get("a")), None)
-                if not video and links:
-                    video = links[0].get("a")
-                if video:
-                    return {"images": None, "video": video}
-            print(f"[WARN] LoveTik status={resp.status} body={body[:100]}", flush=True)
-    except Exception as e:
-        print(f"[WARN] LoveTik: {type(e).__name__}: {e}", flush=True)
-
-    # 3) Резервный TiklyDown API
     try:
-        async with session.get(
-            API_TIKLYDOWN,
-            params={"url": url},
-            headers=HEADERS,
-            timeout=api_timeout,
-        ) as resp:
-            if resp.status == 200:
-                res = await resp.json(content_type=None)
-                images = res.get("images")
-                if images:
-                    img_urls = [img["url"] if isinstance(img, dict) else img for img in images]
-                    return {"images": img_urls, "video": None}
-                vid = res.get("video") or {}
-                video = vid.get("noWatermark") or vid.get("watermark")
-                if video:
-                    return {"images": None, "video": video}
-            print(f"[WARN] TiklyDown status={resp.status}", flush=True)
+        video = await asyncio.to_thread(_ytdlp_tiktok)
+        if video:
+            return {"images": None, "video": video}
     except Exception as e:
-        print(f"[WARN] TiklyDown: {type(e).__name__}: {e}", flush=True)
+        print(f"[WARN] yt-dlp TikTok: {type(e).__name__}: {e}", flush=True)
 
-    raise ValueError("Не удалось получить ссылку на медиа ни от одного API")
+    raise ValueError("Не удалось получить ссылку на медиа ни от одного источника")
 
 
 
