@@ -152,6 +152,19 @@ async def cmd_post(message: Message, command: CommandObject):
         f"Не доставлено (заблокировали бота / ошибка): {failed}"
     )
 
+@dp.message(F.document)
+async def upload_cookies(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    if message.document.file_name != "cookies.txt":
+        await message.answer("Отправь файл именно с именем cookies.txt")
+        return
+
+    await bot.download(message.document, destination="cookies.txt")
+    await message.answer("✅ Файл cookies.txt успешно сохранён на сервере! Можно проверять YouTube.")
+
+
 
 async def fetch_tiktok_media(session: aiohttp.ClientSession, url: str) -> dict:
     api_timeout = aiohttp.ClientTimeout(total=15, sock_connect=8, sock_read=10)
