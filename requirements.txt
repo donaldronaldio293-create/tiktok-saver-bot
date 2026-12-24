@@ -1,5 +1,4 @@
-aiogram
+aiogram>=3.0.0
 aiohttp
-yt-dlp
-imageio-ffmpeg
 curl_cffi
+yt-dlp
