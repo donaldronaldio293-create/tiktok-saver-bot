@@ -516,53 +516,67 @@ async def fetch_tiktok_media(
 def download_youtube_sync(url: str, tmp_dir: str):
     out_tmpl = os.path.join(tmp_dir, "yt_video.%(ext)s")
 
-    ydl_opts = {
-        # Сначала пробуем склеить видео+аудио (если есть ffmpeg), иначе берём любой готовый поток (включая HLS/mp4/webm)
-        "format": (
-            "bestvideo[height<=720][filesize<45M]+bestaudio[filesize<5M]"
-            "/best[height<=720][acodec!=none][vcodec!=none]"
-            "/best[acodec!=none][vcodec!=none]"
-            "/best"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": out_tmpl,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "max_filesize": MAX_TELEGRAM_SIZE,
-    }
+    # Две конфигурации: 1) android_vr/tv без куков (не требуют JS-рантайм)
+    # 2) стандартный клиент с куками (если видео требует вход в аккаунт)
+    attempts = [
+        {
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}},
+            "use_cookies": False,
+        },
+        {
+            "extractor_args": {"youtube": {"player_client": ["web", "mweb"]}},
+            "use_cookies": True,
+        },
+    ]
 
-    if os.path.exists(COOKIES_FILE):
-        ydl_opts["cookiefile"] = COOKIES_FILE
+    last_error = None
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    for cfg in attempts:
+        ydl_opts = {
+            "format": "best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]/best",
+            "outtmpl": out_tmpl,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "max_filesize": MAX_TELEGRAM_SIZE,
+            "extractor_args": cfg["extractor_args"],
+        }
 
-        if not info:
-            return None, "Не удалось получить информацию о видео."
+        if cfg["use_cookies"] and os.path.exists(COOKIES_FILE):
+            ydl_opts["cookiefile"] = COOKIES_FILE
 
-        if info.get("is_live"):
-            return None, "Прямые трансляции скачать нельзя."
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    continue
 
-        approx_size = info.get("filesize") or info.get("filesize_approx") or 0
-        if approx_size and approx_size > MAX_TELEGRAM_SIZE:
-            size_mb = approx_size / (1024 * 1024)
-            return None, (
-                f"Видео весит ~{size_mb:.1f} МБ — "
-                "больше лимита Telegram (50 МБ)."
-            )
+                if info.get("is_live"):
+                    return None, "Прямые трансляции скачать нельзя."
 
-        ydl.download([url])
+                approx_size = info.get("filesize") or info.get("filesize_approx") or 0
+                if approx_size and approx_size > MAX_TELEGRAM_SIZE:
+                    size_mb = approx_size / (1024 * 1024)
+                    return None, f"Видео весит ~{size_mb:.1f} МБ — больше лимита Telegram (50 МБ)."
 
-    files = os.listdir(tmp_dir)
-    if not files:
-        return None, "Видео превышает лимит 50 МБ или недоступно для скачивания."
+                ydl.download([url])
 
-    file_path = os.path.join(tmp_dir, files[0])
-    if os.path.getsize(file_path) > MAX_TELEGRAM_SIZE:
-        return None, "Видео больше 50 МБ (лимит Telegram)."
+            files = os.listdir(tmp_dir)
+            if files:
+                file_path = os.path.join(tmp_dir, files[0])
+                if os.path.getsize(file_path) > MAX_TELEGRAM_SIZE:
+                    return None, "Видео больше 50 МБ (лимит Telegram)."
+                return file_path, None
 
-    return file_path, None
+        except Exception as e:
+            last_error = e
+            print(f"[YT ATTEMPT WARN] {cfg['extractor_args']}: {e}", flush=True)
+
+    if last_error:
+        raise last_error
+
+    return None, "Видео превышает лимит 50 МБ или недоступно для скачивания."
+
 
 
 # ==================== START ====================
