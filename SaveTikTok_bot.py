@@ -514,34 +514,28 @@ async def fetch_tiktok_media(
 # ==================== YOUTUBE: СКАЧИВАНИЕ ====================
 
 def download_youtube_sync(url: str, tmp_dir: str):
-
-    out_tmpl = os.path.join(
-        tmp_dir,
-        "yt_video.%(ext)s",
-    )
+    out_tmpl = os.path.join(tmp_dir, "yt_video.%(ext)s")
 
     ydl_opts = {
+        # Сначала пробуем склеить видео+аудио (если есть ffmpeg), иначе берём любой готовый поток (включая HLS/mp4/webm)
         "format": (
-            "best[ext=mp4][acodec!=none][vcodec!=none][filesize<50M]"
-            "/best[ext=mp4][acodec!=none][vcodec!=none]"
+            "bestvideo[height<=720][filesize<45M]+bestaudio[filesize<5M]"
+            "/best[height<=720][acodec!=none][vcodec!=none]"
+            "/best[acodec!=none][vcodec!=none]"
+            "/best"
         ),
+        "merge_output_format": "mp4",
         "outtmpl": out_tmpl,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "max_filesize": MAX_TELEGRAM_SIZE,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["ios", "mweb", "web"],
-            }
-        },
     }
 
     if os.path.exists(COOKIES_FILE):
         ydl_opts["cookiefile"] = COOKIES_FILE
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-
         info = ydl.extract_info(url, download=False)
 
         if not info:
@@ -550,16 +544,9 @@ def download_youtube_sync(url: str, tmp_dir: str):
         if info.get("is_live"):
             return None, "Прямые трансляции скачать нельзя."
 
-        approx_size = (
-            info.get("filesize")
-            or info.get("filesize_approx")
-            or 0
-        )
-
+        approx_size = info.get("filesize") or info.get("filesize_approx") or 0
         if approx_size and approx_size > MAX_TELEGRAM_SIZE:
-
             size_mb = approx_size / (1024 * 1024)
-
             return None, (
                 f"Видео весит ~{size_mb:.1f} МБ — "
                 "больше лимита Telegram (50 МБ)."
@@ -568,18 +555,15 @@ def download_youtube_sync(url: str, tmp_dir: str):
         ydl.download([url])
 
     files = os.listdir(tmp_dir)
-
     if not files:
-        return None, (
-            "Видео превышает лимит 50 МБ или недоступно для скачивания."
-        )
+        return None, "Видео превышает лимит 50 МБ или недоступно для скачивания."
 
     file_path = os.path.join(tmp_dir, files[0])
-
     if os.path.getsize(file_path) > MAX_TELEGRAM_SIZE:
         return None, "Видео больше 50 МБ (лимит Telegram)."
 
     return file_path, None
+
 
 # ==================== START ====================
 
